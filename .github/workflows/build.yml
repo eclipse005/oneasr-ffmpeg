@@ -312,13 +312,17 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
           TAG: ${{ needs.prep.outputs.release_tag }}
           VER: ${{ needs.prep.outputs.ffmpeg_version }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/*.zip --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/*.zip -R "$REPO" --clobber
           else
             gh release create "$TAG" artifacts/*.zip \
+              -R "$REPO" \
+              --target "$SHA" \
               --title "FFmpeg ${VER} (slim LGPL for OneAsr)" \
               --notes "Slim static LGPL FFmpeg ${VER} builds for OneAsr (duration probing + audio decode + 16 kHz mono pcm_s16le WAV export)."
           fi
