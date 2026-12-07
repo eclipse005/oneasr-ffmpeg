@@ -1,0 +1,324 @@
+name: Build Slim FFmpeg
+
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: "Official FFmpeg source version (e.g. 7.1.2)"
+        required: true
+        default: "7.1.2"
+      release_tag:
+        description: "GitHub Release tag to publish (e.g. 7.1.2-lite)"
+        required: true
+        default: "7.1.2-lite"
+  push:
+    tags:
+      - "*-lite"
+
+permissions:
+  contents: write
+
+jobs:
+  prep:
+    runs-on: ubuntu-24.04
+    outputs:
+      ffmpeg_version: ${{ steps.meta.outputs.ffmpeg_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      source_url: ${{ steps.meta.outputs.source_url }}
+      source_sha256: ${{ steps.meta.outputs.source_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and verify official FFmpeg tarball checksum
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG%-lite}"
+          else
+            TAG="${{ github.event.inputs.release_tag }}"
+            VER="${{ github.event.inputs.ffmpeg_version }}"
+          fi
+          URL="https://ffmpeg.org/releases/ffmpeg-${VER}.tar.xz"
+          echo "Downloading ${URL} + .asc..."
+          curl -fsSL --retry 3 -o "ffmpeg-${VER}.tar.xz" "${URL}"
+          curl -fsSL --retry 3 -o "ffmpeg-${VER}.tar.xz.asc" "${URL}.asc"
+          curl -fsSL --retry 3 -o ffmpeg-devel.asc "https://ffmpeg.org/ffmpeg-devel.asc"
+          gpg --import ffmpeg-devel.asc
+          gpg --verify "ffmpeg-${VER}.tar.xz.asc" "ffmpeg-${VER}.tar.xz"
+          SHA="$(sha256sum "ffmpeg-${VER}.tar.xz" | awk '{print $1}')"
+          echo "Verified ${URL} sha256=${SHA}"
+          echo "ffmpeg_version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "source_url=${URL}" >> "$GITHUB_OUTPUT"
+          echo "source_sha256=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Install system ffmpeg to generate multi-format smoke test fixtures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Generate smoke test fixtures
+        run: |
+          mkdir -p fixtures
+          # Pure audio formats
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -ar 44100 -ac 2 fixtures/sample.wav
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a libmp3lame -q:a 4 fixtures/sample.mp3
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a flac fixtures/sample.flac
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a aac fixtures/sample.m4a
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a aac -f adts fixtures/sample.aac
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a libvorbis fixtures/sample.ogg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a libopus fixtures/sample.opus
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a wmav2 fixtures/sample.wma
+          # Video + audio containers (including libx264/mpeg4/vp8 video streams to verify -vn + duration probing)
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libx264 -pix_fmt yuv420p -c:a aac fixtures/sample.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libx264 -pix_fmt yuv420p -c:a aac fixtures/sample.mov
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libx264 -pix_fmt yuv420p -c:a libopus fixtures/sample.mkv
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libvpx -c:a libopus fixtures/sample.webm
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v mpeg4 -c:a libmp3lame fixtures/sample.avi
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v flv1 -c:a libmp3lame -ar 44100 fixtures/sample.flv
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v mpeg2video -c:a mp2 fixtures/sample.ts
+          ls -lh fixtures
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixtures
+          path: fixtures/
+
+  build-linux:
+    needs: prep
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            asset: ffmpeg-linux-x64.zip
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            asset: ffmpeg-linux-arm64.zip
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixtures
+          path: fixtures/
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          PKG="build-essential musl-tools pkg-config python3 zip unzip file xz-utils"
+          if [[ "${{ matrix.arch }}" == "x64" ]]; then
+            PKG="$PKG nasm"
+          fi
+          sudo apt-get install -y -qq $PKG
+
+      - name: Fetch and verify FFmpeg source
+        run: |
+          VER="${{ needs.prep.outputs.ffmpeg_version }}"
+          curl -fsSL --retry 3 -o ffmpeg.tar.xz "${{ needs.prep.outputs.source_url }}"
+          echo "${{ needs.prep.outputs.source_sha256 }}  ffmpeg.tar.xz" | sha256sum -c -
+          mkdir -p src
+          tar -xf ffmpeg.tar.xz --strip-components=1 -C src
+
+      - name: Configure and build static slim ffmpeg
+        run: |
+          source ./configure-flags.sh
+          mapfile -t FLAGS < <(print_ffmpeg_configure_flags)
+          mkdir -p build
+          cd build
+          ../src/configure \
+            --cc=musl-gcc \
+            --extra-ldflags="-static" \
+            "${FLAGS[@]}"
+          make -j"$(nproc)" ffmpeg
+          strip ffmpeg
+          file ffmpeg
+          ls -lh ffmpeg
+
+      - name: Smoke test slim ffmpeg
+        run: |
+          chmod +x ./smoke-test.sh
+          ./smoke-test.sh ./build/ffmpeg ./fixtures
+
+      - name: Package ${{ matrix.asset }}
+        run: |
+          mkdir -p dist
+          cp ./build/ffmpeg dist/ffmpeg
+          chmod 755 dist/ffmpeg
+          (cd dist && zip -9 "../${{ matrix.asset }}" ffmpeg)
+          ls -lh "${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  build-macos:
+    needs: prep
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            asset: ffmpeg-osx-arm64.zip
+          - arch: x64
+            runner: macos-15-intel
+            asset: ffmpeg-osx-x64.zip
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixtures
+          path: fixtures/
+
+      - name: Install nasm (x64 only)
+        if: matrix.arch == 'x64'
+        run: brew install nasm
+
+      - name: Fetch and verify FFmpeg source
+        run: |
+          curl -fsSL --retry 3 -o ffmpeg.tar.xz "${{ needs.prep.outputs.source_url }}"
+          echo "${{ needs.prep.outputs.source_sha256 }}  ffmpeg.tar.xz" | shasum -a 256 -c -
+          mkdir -p src
+          tar -xf ffmpeg.tar.xz --strip-components=1 -C src
+
+      - name: Configure and build slim ffmpeg
+        run: |
+          source ./configure-flags.sh
+          FLAGS=()
+          while IFS= read -r line; do
+            FLAGS+=("$line")
+          done < <(print_ffmpeg_configure_flags)
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            MIN_VER="11.0"
+          else
+            MIN_VER="10.15"
+          fi
+          mkdir -p build
+          cd build
+          ../src/configure \
+            --cc=clang \
+            --extra-cflags="-mmacosx-version-min=${MIN_VER}" \
+            --extra-ldflags="-mmacosx-version-min=${MIN_VER} -Wl,-dead_strip" \
+            "${FLAGS[@]}"
+          make -j"$(sysctl -n hw.ncpu)" ffmpeg
+          strip -x ffmpeg
+          otool -L ffmpeg
+          ls -lh ffmpeg
+
+      - name: Smoke test slim ffmpeg
+        run: |
+          chmod +x ./smoke-test.sh
+          ./smoke-test.sh ./build/ffmpeg ./fixtures
+
+      - name: Package ${{ matrix.asset }}
+        run: |
+          mkdir -p dist
+          cp ./build/ffmpeg dist/ffmpeg
+          chmod 755 dist/ffmpeg
+          (cd dist && zip -9 "../${{ matrix.asset }}" ffmpeg)
+          ls -lh "${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  build-windows:
+    needs: prep
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixtures
+          path: fixtures/
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-python
+            make
+            xz
+            zip
+
+      - name: Fetch and verify FFmpeg source
+        run: |
+          curl -fsSL --retry 3 -o ffmpeg.tar.xz "${{ needs.prep.outputs.source_url }}"
+          echo "${{ needs.prep.outputs.source_sha256 }}  ffmpeg.tar.xz" | sha256sum -c -
+          mkdir -p src
+          tar -xf ffmpeg.tar.xz --strip-components=1 -C src
+
+      - name: Configure and build static slim ffmpeg.exe
+        run: |
+          source ./configure-flags.sh
+          mapfile -t FLAGS < <(print_ffmpeg_configure_flags)
+          mkdir -p build
+          cd build
+          ../src/configure \
+            --target-os=mingw32 \
+            --arch=x86_64 \
+            --extra-ldflags="-static" \
+            "${FLAGS[@]}"
+          make -j"$(nproc)" ffmpeg.exe
+          strip ffmpeg.exe
+          echo "==> Checking DLL dependencies (must only be standard Windows DLLs):"
+          objdump -p ffmpeg.exe | grep "DLL Name:"
+          ls -lh ffmpeg.exe
+
+      - name: Smoke test slim ffmpeg.exe
+        run: |
+          chmod +x ./smoke-test.sh
+          ./smoke-test.sh ./build/ffmpeg.exe ./fixtures
+
+      - name: Package ffmpeg-windows-x64.zip
+        run: |
+          mkdir -p dist
+          cp ./build/ffmpeg.exe dist/ffmpeg.exe
+          (cd dist && zip -9 "../ffmpeg-windows-x64.zip" ffmpeg.exe)
+          ls -lh ffmpeg-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-windows-x64.zip
+          path: ffmpeg-windows-x64.zip
+
+  release:
+    needs: [prep, build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Show built archive sizes and sha256
+        run: |
+          ls -lh artifacts/
+          sha256sum artifacts/*.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prep.outputs.release_tag }}
+          VER: ${{ needs.prep.outputs.ffmpeg_version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/*.zip --clobber
+          else
+            gh release create "$TAG" artifacts/*.zip \
+              --title "FFmpeg ${VER} (slim LGPL for OneAsr)" \
+              --notes "Slim static LGPL FFmpeg ${VER} builds for OneAsr (duration probing + audio decode + 16 kHz mono pcm_s16le WAV export)."
+          fi

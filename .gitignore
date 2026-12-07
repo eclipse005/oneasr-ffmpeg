@@ -1,0 +1,7 @@
+build/
+src/
+dist/
+*.zip
+*.tar.xz
+*.wav
+.DS_Store
