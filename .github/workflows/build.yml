@@ -1,4 +1,4 @@
-name: Build Slim FFmpeg
+name: Build GPL FFmpeg
 
 on:
   workflow_dispatch:
@@ -8,12 +8,21 @@ on:
         required: true
         default: "7.1.2"
       release_tag:
-        description: "GitHub Release tag to publish (e.g. 7.1.2-lite)"
+        description: >-
+          Release tag (must end in -gpl, e.g. 7.1.2-gpl); published
+          only when publish is checked
         required: true
-        default: "7.1.2-lite"
+        default: "7.1.2-gpl"
+      publish:
+        description: >-
+          Publish the GitHub Release (off = build only: artifacts +
+          sizes in the step summary)
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
-      - "*-lite"
+      - "*-gpl"
 
 permissions:
   contents: write
@@ -31,19 +40,32 @@ jobs:
 
       - name: Resolve version and verify official FFmpeg tarball checksum
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_FFMPEG_VERSION: ${{ inputs.ffmpeg_version }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
+          if [[ "$EVENT_NAME" == "push" ]]; then
             TAG="${GITHUB_REF_NAME}"
-            VER="${TAG%-lite}"
+            VER="${TAG%-gpl}"
           else
-            TAG="${{ github.event.inputs.release_tag }}"
-            VER="${{ github.event.inputs.ffmpeg_version }}"
+            TAG="$INPUT_RELEASE_TAG"
+            VER="$INPUT_FFMPEG_VERSION"
+          fi
+          case "$TAG" in
+            *-gpl) ;;
+            *) echo "ERROR: release tag '$TAG' must end in -gpl" >&2; exit 1 ;;
+          esac
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: ffmpeg version '$VER' is not X.Y.Z" >&2
+            exit 1
           fi
           URL="https://ffmpeg.org/releases/ffmpeg-${VER}.tar.xz"
           echo "Downloading ${URL} + .asc..."
           curl -fsSL --retry 3 -o "ffmpeg-${VER}.tar.xz" "${URL}"
           curl -fsSL --retry 3 -o "ffmpeg-${VER}.tar.xz.asc" "${URL}.asc"
-          curl -fsSL --retry 3 -o ffmpeg-devel.asc "https://ffmpeg.org/ffmpeg-devel.asc"
+          curl -fsSL --retry 3 -o ffmpeg-devel.asc \
+            "https://ffmpeg.org/ffmpeg-devel.asc"
           gpg --import ffmpeg-devel.asc
           gpg --verify "ffmpeg-${VER}.tar.xz.asc" "ffmpeg-${VER}.tar.xz"
           SHA="$(sha256sum "ffmpeg-${VER}.tar.xz" | awk '{print $1}')"
@@ -62,22 +84,63 @@ jobs:
         run: |
           mkdir -p fixtures
           # Pure audio formats
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -ar 44100 -ac 2 fixtures/sample.wav
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a libmp3lame -q:a 4 fixtures/sample.mp3
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a flac fixtures/sample.flac
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a aac fixtures/sample.m4a
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a aac -f adts fixtures/sample.aac
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a libvorbis fixtures/sample.ogg
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a libopus fixtures/sample.opus
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=1" -c:a wmav2 fixtures/sample.wma
-          # Video + audio containers (including libx264/mpeg4/vp8 video streams to verify -vn + duration probing)
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libx264 -pix_fmt yuv420p -c:a aac fixtures/sample.mp4
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libx264 -pix_fmt yuv420p -c:a aac fixtures/sample.mov
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libx264 -pix_fmt yuv420p -c:a libopus fixtures/sample.mkv
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v libvpx -c:a libopus fixtures/sample.webm
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v mpeg4 -c:a libmp3lame fixtures/sample.avi
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v flv1 -c:a libmp3lame -ar 44100 fixtures/sample.flv
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:d=1" -f lavfi -i "sine=frequency=440:duration=1" -c:v mpeg2video -c:a mp2 fixtures/sample.ts
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -ar 44100 -ac 2 \
+            fixtures/sample.wav
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:a libmp3lame -q:a 4 \
+            fixtures/sample.mp3
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:a flac fixtures/sample.flac
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:a aac fixtures/sample.m4a
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:a aac -f adts \
+            fixtures/sample.aac
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:a libvorbis \
+            fixtures/sample.ogg
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:a libopus \
+            fixtures/sample.opus
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:a wmav2 fixtures/sample.wma
+          # Video + audio containers (including libx264/mpeg4/vp8
+          # streams to verify -vn + duration probing)
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "color=c=black:s=64x64:d=1" -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:v libx264 \
+            -pix_fmt yuv420p -c:a aac fixtures/sample.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "color=c=black:s=64x64:d=1" -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:v libx264 \
+            -pix_fmt yuv420p -c:a aac fixtures/sample.mov
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "color=c=black:s=64x64:d=1" -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:v libx264 \
+            -pix_fmt yuv420p -c:a libopus fixtures/sample.mkv
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "color=c=black:s=64x64:d=1" -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:v libvpx \
+            -c:a libopus fixtures/sample.webm
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "color=c=black:s=64x64:d=1" -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:v mpeg4 \
+            -c:a libmp3lame fixtures/sample.avi
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "color=c=black:s=64x64:d=1" -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:v flv1 \
+            -c:a libmp3lame -ar 44100 fixtures/sample.flv
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "color=c=black:s=64x64:d=1" -f lavfi \
+            -i "sine=frequency=440:duration=1" -c:v mpeg2video \
+            -c:a mp2 fixtures/sample.ts
+          # Subtitle burn fixture: 640x360 moving testsrc2 + AAC, 3s. The smoke
+          # test burns/extracts real ASS over this exact file.
+          ffmpeg -hide_banner -loglevel error -f lavfi \
+            -i "testsrc2=size=640x360:rate=25:duration=3" -f lavfi \
+            -i "sine=frequency=440:duration=3" -c:v libx264 \
+            -pix_fmt yuv420p -c:a aac fixtures/burn.mp4
           ls -lh fixtures
 
       - uses: actions/upload-artifact@v4
@@ -105,50 +168,58 @@ jobs:
           name: fixtures
           path: fixtures/
 
-      - name: Install build dependencies
+      - name: Install host tools for smoke/package
         run: |
           sudo apt-get update -qq
-          PKG="build-essential musl-tools pkg-config python3 zip unzip file xz-utils"
-          if [[ "${{ matrix.arch }}" == "x64" ]]; then
-            PKG="$PKG nasm"
-          fi
-          sudo apt-get install -y -qq $PKG
+          sudo apt-get install -y -qq python3 zip unzip file xz-utils
 
       - name: Fetch and verify FFmpeg source
+        env:
+          SOURCE_URL: ${{ needs.prep.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.prep.outputs.source_sha256 }}
         run: |
-          VER="${{ needs.prep.outputs.ffmpeg_version }}"
-          curl -fsSL --retry 3 -o ffmpeg.tar.xz "${{ needs.prep.outputs.source_url }}"
-          echo "${{ needs.prep.outputs.source_sha256 }}  ffmpeg.tar.xz" | sha256sum -c -
+          curl -fsSL --retry 3 -o ffmpeg.tar.xz "$SOURCE_URL"
+          echo "$SOURCE_SHA256  ffmpeg.tar.xz" | sha256sum -c -
           mkdir -p src
           tar -xf ffmpeg.tar.xz --strip-components=1 -C src
 
-      - name: Configure and build static slim ffmpeg
+      - name: Build static GPL ffmpeg in Alpine container (native musl gcc/g++)
         run: |
-          source ./configure-flags.sh
-          mapfile -t FLAGS < <(print_ffmpeg_configure_flags)
-          mkdir -p build
-          cd build
-          ../src/configure \
-            --cc=musl-gcc \
-            --extra-ldflags="-static" \
-            "${FLAGS[@]}"
-          make -j"$(nproc)" ffmpeg
-          strip ffmpeg
-          file ffmpeg
-          ls -lh ffmpeg
+          docker run --rm -v "$PWD:/work" -w /work alpine:3.21 sh -eu -c '
+            apk add --no-cache build-base bash coreutils pkgconf gperf \
+              xz bzip2 curl file make python3
+            if [ "$(uname -m)" = x86_64 ]; then apk add --no-cache nasm; fi
+            bash ./linux-build.sh'
 
-      - name: Smoke test slim ffmpeg
+      - name: Smoke test GPL ffmpeg
         run: |
           chmod +x ./smoke-test.sh
           ./smoke-test.sh ./build/ffmpeg ./fixtures
 
       - name: Package ${{ matrix.asset }}
+        env:
+          ASSET_NAME: ${{ matrix.asset }}
         run: |
           mkdir -p dist
           cp ./build/ffmpeg dist/ffmpeg
           chmod 755 dist/ffmpeg
-          (cd dist && zip -9 "../${{ matrix.asset }}" ffmpeg)
-          ls -lh "${{ matrix.asset }}"
+          (cd dist && zip -9 "../$ASSET_NAME" ffmpeg)
+          ls -lh "$ASSET_NAME"
+
+      - name: Report binary and archive sizes (MiB)
+        env:
+          ASSET_NAME: ${{ matrix.asset }}
+        run: |
+          {
+            echo "### $ASSET_NAME sizes"
+            echo '```'
+            python3 - "dist/ffmpeg" "$ASSET_NAME" <<'PY'
+          import os, sys
+          for p in sys.argv[1:]:
+              print(f"{p}: {os.path.getsize(p)/1048576:.2f} MiB")
+          PY
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -175,53 +246,101 @@ jobs:
           name: fixtures
           path: fixtures/
 
-      - name: Install nasm (x64 only)
-        if: matrix.arch == 'x64'
-        run: brew install nasm
+      - name: Install build tools (pkgconf, nasm on x64)
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          brew install pkgconf
+          if [[ "$MATRIX_ARCH" == 'x64' ]]; then
+            brew install nasm
+          fi
 
       - name: Fetch and verify FFmpeg source
+        env:
+          SOURCE_URL: ${{ needs.prep.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.prep.outputs.source_sha256 }}
         run: |
-          curl -fsSL --retry 3 -o ffmpeg.tar.xz "${{ needs.prep.outputs.source_url }}"
-          echo "${{ needs.prep.outputs.source_sha256 }}  ffmpeg.tar.xz" | shasum -a 256 -c -
+          curl -fsSL --retry 3 -o ffmpeg.tar.xz "$SOURCE_URL"
+          echo "$SOURCE_SHA256  ffmpeg.tar.xz" | shasum -a 256 -c -
           mkdir -p src
           tar -xf ffmpeg.tar.xz --strip-components=1 -C src
 
-      - name: Configure and build slim ffmpeg
+      - name: Build static dependencies (libass/libx264 tree)
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
+          if [[ "$MATRIX_ARCH" == "arm64" ]]; then
+            MIN_VER="11.0"
+          else
+            MIN_VER="10.15"
+          fi
+          export CFLAGS="-mmacosx-version-min=${MIN_VER}"
+          export LDFLAGS="-mmacosx-version-min=${MIN_VER}"
+          bash ./build-deps.sh "$PWD/deps-install" "$PWD/deps-build"
+
+      - name: Configure and build GPL ffmpeg
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          ROOT="$PWD"
           source ./configure-flags.sh
           FLAGS=()
           while IFS= read -r line; do
             FLAGS+=("$line")
           done < <(print_ffmpeg_configure_flags)
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+          if [[ "$MATRIX_ARCH" == "arm64" ]]; then
             MIN_VER="11.0"
           else
             MIN_VER="10.15"
           fi
+          p="$ROOT/deps-install/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$p${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           mkdir -p build
           cd build
+          CFLAGS_MIN="-mmacosx-version-min=${MIN_VER}"
+          LDFLAGS_MIN="$CFLAGS_MIN -Wl,-dead_strip"
           ../src/configure \
             --cc=clang \
-            --extra-cflags="-mmacosx-version-min=${MIN_VER}" \
-            --extra-ldflags="-mmacosx-version-min=${MIN_VER} -Wl,-dead_strip" \
+            --pkg-config-flags=--static \
+            --extra-cflags="$CFLAGS_MIN -I$ROOT/deps-install/include" \
+            --extra-ldflags="$LDFLAGS_MIN -L$ROOT/deps-install/lib" \
+            --extra-libs=-lc++ \
             "${FLAGS[@]}"
+          assert_ffmpeg_config .
           make -j"$(sysctl -n hw.ncpu)" ffmpeg
           strip -x ffmpeg
           otool -L ffmpeg
           ls -lh ffmpeg
 
-      - name: Smoke test slim ffmpeg
+      - name: Smoke test GPL ffmpeg
         run: |
           chmod +x ./smoke-test.sh
           ./smoke-test.sh ./build/ffmpeg ./fixtures
 
       - name: Package ${{ matrix.asset }}
+        env:
+          ASSET_NAME: ${{ matrix.asset }}
         run: |
           mkdir -p dist
           cp ./build/ffmpeg dist/ffmpeg
           chmod 755 dist/ffmpeg
-          (cd dist && zip -9 "../${{ matrix.asset }}" ffmpeg)
-          ls -lh "${{ matrix.asset }}"
+          (cd dist && zip -9 "../$ASSET_NAME" ffmpeg)
+          ls -lh "$ASSET_NAME"
+
+      - name: Report binary and archive sizes (MiB)
+        env:
+          ASSET_NAME: ${{ matrix.asset }}
+        run: |
+          {
+            echo "### $ASSET_NAME sizes"
+            echo '```'
+            python3 - "dist/ffmpeg" "$ASSET_NAME" <<'PY'
+          import os, sys
+          for p in sys.argv[1:]:
+              print(f"{p}: {os.path.getsize(p)/1048576:.2f} MiB")
+          PY
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -252,33 +371,49 @@ jobs:
             mingw-w64-x86_64-python
             make
             xz
+            bzip2
+            curl
             zip
 
       - name: Fetch and verify FFmpeg source
+        env:
+          SOURCE_URL: ${{ needs.prep.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.prep.outputs.source_sha256 }}
         run: |
-          curl -fsSL --retry 3 -o ffmpeg.tar.xz "${{ needs.prep.outputs.source_url }}"
-          echo "${{ needs.prep.outputs.source_sha256 }}  ffmpeg.tar.xz" | sha256sum -c -
+          curl -fsSL --retry 3 -o ffmpeg.tar.xz "$SOURCE_URL"
+          echo "$SOURCE_SHA256  ffmpeg.tar.xz" | sha256sum -c -
           mkdir -p src
           tar -xf ffmpeg.tar.xz --strip-components=1 -C src
 
-      - name: Configure and build static slim ffmpeg.exe
+      - name: Build static dependencies (libass/libx264 tree)
         run: |
+          bash ./build-deps.sh "$PWD/deps-install" "$PWD/deps-build"
+
+      - name: Configure and build static GPL ffmpeg.exe
+        run: |
+          ROOT="$PWD"
           source ./configure-flags.sh
           mapfile -t FLAGS < <(print_ffmpeg_configure_flags)
+          p="$ROOT/deps-install/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$p${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           mkdir -p build
           cd build
           ../src/configure \
             --target-os=mingw32 \
             --arch=x86_64 \
-            --extra-ldflags="-static" \
+            --pkg-config-flags=--static \
+            --extra-cflags="-I$ROOT/deps-install/include" \
+            --extra-ldflags="-static -L$ROOT/deps-install/lib" \
+            --extra-libs=-lstdc++ \
             "${FLAGS[@]}"
+          assert_ffmpeg_config .
           make -j"$(nproc)" ffmpeg.exe
           strip ffmpeg.exe
-          echo "==> Checking DLL dependencies (must only be standard Windows DLLs):"
+          echo "==> Checking DLL dependencies:"
           objdump -p ffmpeg.exe | grep "DLL Name:"
           ls -lh ffmpeg.exe
 
-      - name: Smoke test slim ffmpeg.exe
+      - name: Smoke test GPL ffmpeg.exe
         run: |
           chmod +x ./smoke-test.sh
           ./smoke-test.sh ./build/ffmpeg.exe ./fixtures
@@ -290,15 +425,31 @@ jobs:
           (cd dist && zip -9 "../ffmpeg-windows-x64.zip" ffmpeg.exe)
           ls -lh ffmpeg-windows-x64.zip
 
+      - name: Report binary and archive sizes (MiB)
+        run: |
+          {
+            echo "### ffmpeg-windows-x64.zip sizes"
+            echo '```'
+            python3 - "dist/ffmpeg.exe" \
+              "ffmpeg-windows-x64.zip" <<'PY'
+          import os, sys
+          for p in sys.argv[1:]:
+              print(f"{p}: {os.path.getsize(p)/1048576:.2f} MiB")
+          PY
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ffmpeg-windows-x64.zip
           path: ffmpeg-windows-x64.zip
 
   release:
+    if: ${{ github.event_name == 'push' || inputs.publish == true }}
     needs: [prep, build-linux, build-macos, build-windows]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -309,6 +460,39 @@ jobs:
           ls -lh artifacts/
           sha256sum artifacts/*.zip
 
+      - name: Collect corresponding sources and build manifest
+        env:
+          VER: ${{ needs.prep.outputs.ffmpeg_version }}
+          TAG: ${{ needs.prep.outputs.release_tag }}
+          SOURCE_URL: ${{ needs.prep.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.prep.outputs.source_sha256 }}
+        run: |
+          mkdir -p sources
+          # FFmpeg itself (GPL corresponding source), checksum re-verified
+          # against the value the prep job pinned after GPG verification.
+          curl -fsSL --retry 3 -o "sources/ffmpeg-${VER}.tar.xz" "$SOURCE_URL"
+          echo "${SOURCE_SHA256}  sources/ffmpeg-${VER}.tar.xz" | sha256sum -c -
+          # Every static dependency tarball, verified against deps-versions.sh.
+          bash ./build-deps.sh --fetch-only sources
+          cp README.md configure-flags.sh deps-versions.sh \
+            build-deps.sh linux-build.sh smoke-test.sh sources/
+          {
+            echo "oneasr-ffmpeg ${TAG} - corresponding source manifest"
+            echo
+            echo "FFmpeg ${VER}: ${SOURCE_URL}"
+            echo "  sha256: ${SOURCE_SHA256}"
+            echo
+            echo "Static dependencies (name<TAB>version<TAB>url<TAB>sha256):"
+            bash -c 'source ./deps-versions.sh; print_static_deps'
+            echo
+            echo "FFmpeg configure flags (one per line):"
+            bash -c 'source ./configure-flags.sh; print_ffmpeg_configure_flags'
+            echo
+            echo "Rebuild: see README.md in this release (build-deps.sh, then"
+            echo "src/configure with the flags above plus the deps prefix)."
+          } > sources/SOURCES.txt
+          ls -lh sources/
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -317,12 +501,25 @@ jobs:
           TAG: ${{ needs.prep.outputs.release_tag }}
           VER: ${{ needs.prep.outputs.ffmpeg_version }}
         run: |
+          NOTES="GPL FFmpeg ${VER} builds for OneAsr: one static binary per "
+          NOTES+="platform covering audio transcription (16 kHz mono "
+          NOTES+="pcm_s16le WAV), subtitle preview frames/streams (libass), "
+          NOTES+="and hard-burned MP4 (libx264 + copied audio). Built with "
+          NOTES+="--enable-gpl (libx264); --enable-nonfree is never used. "
+          NOTES+="Static zlib/libass/freetype/harfbuzz/fribidi (plus "
+          NOTES+="fontconfig/expat on Linux; CoreText on macOS and "
+          NOTES+="DirectWrite on Windows) and libx264 are built from the "
+          NOTES+="pinned sources in SOURCES.txt; the FFmpeg and dependency "
+          NOTES+="tarballs are attached to this release as the corresponding "
+          NOTES+="source, and README.md (also attached) documents how to "
+          NOTES+="rebuild. Older *-lite releases are unchanged."
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/*.zip -R "$REPO" --clobber
+            gh release upload "$TAG" artifacts/*.zip sources/* \
+              -R "$REPO" --clobber
           else
-            gh release create "$TAG" artifacts/*.zip \
+            gh release create "$TAG" artifacts/*.zip sources/* \
               -R "$REPO" \
               --target "$SHA" \
-              --title "FFmpeg ${VER} (slim LGPL for OneAsr)" \
-              --notes "Slim static LGPL FFmpeg ${VER} builds for OneAsr (duration probing + audio decode + 16 kHz mono pcm_s16le WAV export)."
+              --title "FFmpeg ${VER} (GPL enhanced build for OneAsr)" \
+              --notes "$NOTES"
           fi

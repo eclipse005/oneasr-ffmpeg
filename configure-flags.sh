@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# Shared FFmpeg ./configure flags for OneAsr slim LGPL builds.
+# Shared FFmpeg ./configure flags for OneAsr builds.
 #
-# OneAsr only invokes ffmpeg for two operations:
+# OneAsr invokes this one ffmpeg for:
 #   1. Probing media duration (`ffmpeg -hide_banner -probesize 5M -analyzeduration 5M -i <input>`)
 #   2. Converting audio/video streams to 16 kHz mono 16-bit PCM WAV
 #      (`ffmpeg -hide_banner -loglevel error -nostdin -y -i <input> -vn -ac 1 -ar 16000 -c:a pcm_s16le <out.wav>`)
+#   3. Subtitle preview frames: a single burned PNG frame and a continuous
+#      PNG preview stream (exact command lines in OneAsr
+#      `crates/oneasr-core/src/subtitle/burn.rs`).
+#   4. Hard-burning subtitles into a new MP4 (libx264 video, audio copied).
 #
-# Therefore we start from `--disable-everything`, disable network/ffplay/ffprobe/docs/autodetect,
-# and selectively enable only containers, audio decoders, audio resampling filters, `pcm_s16le`
-# encoder, and `wav` muxer under pure LGPL (no `--enable-gpl`, no `--enable-nonfree`).
+# We start from `--disable-everything`, disable network/ffplay/ffprobe/docs/
+# autodetect, and selectively enable only what those operations need.
+# libx264 is GPLv2+, so the build as a whole is GPL: `--enable-gpl` is
+# required and `--enable-nonfree` is forbidden (nonfree code must never be
+# linked into a redistributable build).
 
 print_ffmpeg_configure_flags() {
   local flags=(
@@ -27,15 +33,39 @@ print_ffmpeg_configure_flags() {
     --disable-autodetect
     --disable-debug
     --enable-small
+    --enable-gpl
 
-    # Protocols (local file & stdio pipe)
+    # External libraries, built static from pinned sources by build-deps.sh
+    # (CI passes their prefix via PKG_CONFIG_PATH / --extra-cflags /
+    # --extra-ldflags; enabling the flags alone would link runner libraries).
+    --enable-libass
+    --enable-libx264
+    # PNG (and other zlib users) select zlib; with autodetect off it must be
+    # requested explicitly, against the static zlib from build-deps.sh.
+    --enable-zlib
+
+    # Protocols (local file & stdio pipe; still no network)
     --enable-protocol=file
     --enable-protocol=pipe
 
-    # Output format & sample encoder
+    # Output formats: WAV extraction, MP4 hard-burn output, PNG frames
+    # (image2 = single-frame .png files, image2pipe = preview stream).
     --enable-muxer=wav
     --enable-muxer=null
+    --enable-muxer=mp4
+    --enable-muxer=image2
+    --enable-muxer=image2pipe
+
+    # Encoders: WAV samples, AAC (smoke-test source generation), PNG frames.
+    # wrapped_avframe is what `-f null` encodes video with (decode checks).
+    # libx264 must be enabled as an encoder component too: --enable-libx264
+    # alone only turns on the external library feature, and with
+    # --disable-everything the encoder itself stays disabled.
+    --enable-encoder=libx264
     --enable-encoder=pcm_s16le
+    --enable-encoder=aac
+    --enable-encoder=png
+    --enable-encoder=wrapped_avframe
 
     # Audio resampling / channel mixing filter graph
     --enable-filter=aresample
@@ -44,7 +74,30 @@ print_ffmpeg_configure_flags() {
     --enable-filter=abuffer
     --enable-filter=abuffersink
 
-    # Container demuxers (audio & video)
+    # Video filter graph: buffer/sink plumbing plus exactly the filters the
+    # subtitle commands use (ass rendering, fps, scale, setpts) and format
+    # conversion for the libx264/pix_fmt path.
+    --enable-filter=buffer
+    --enable-filter=buffersink
+    --enable-filter=null
+    --enable-filter=format
+    --enable-filter=ass
+    --enable-filter=scale
+    --enable-filter=fps
+    --enable-filter=setpts
+
+    # Bitstream filters are auto-inserted by the ffmpeg CLI for MP4 paths:
+    # decoding H.264/HEVC out of MP4 and copying AAC into MP4 fail without
+    # the corresponding _mp4toannexb / aac_adtstoasc filters.
+    --enable-bsf=null
+    --enable-bsf=extract_extradata
+    --enable-bsf=h264_mp4toannexb
+    --enable-bsf=hevc_mp4toannexb
+    --enable-bsf=aac_adtstoasc
+
+    # Container demuxers (audio & video). The mov demuxer also covers
+    # mp4/m4a/3gp, matroska also covers webm; there are no separate
+    # mp4/webm demuxer components to enable.
     --enable-demuxer=aac
     --enable-demuxer=ac3
     --enable-demuxer=aiff
@@ -65,15 +118,15 @@ print_ffmpeg_configure_flags() {
     --enable-demuxer=matroska
     --enable-demuxer=mov
     --enable-demuxer=mp3
-    --enable-demuxer=mpegps
+    --enable-demuxer=mpeg
     --enable-demuxer=mpegts
     --enable-demuxer=mpegvideo
     --enable-demuxer=mxf
     --enable-demuxer=nut
     --enable-demuxer=ogg
-    --enable-demuxer=pcm_s16be
-    --enable-demuxer=pcm_s16le
-    --enable-demuxer=pcm_f32le
+    --enable-demuxer=s16be
+    --enable-demuxer=s16le
+    --enable-demuxer=f32le
     --enable-demuxer=rm
     --enable-demuxer=swf
     --enable-demuxer=tak
@@ -112,8 +165,8 @@ print_ffmpeg_configure_flags() {
     --enable-decoder=mp3on4
     --enable-decoder=mp3on4float
     --enable-decoder=opus
-    --enable-decoder=ra_144
-    --enable-decoder=ra_288
+    --enable-decoder=real_144
+    --enable-decoder=real_288
     --enable-decoder=ralf
     --enable-decoder=sipr
     --enable-decoder=tak
@@ -129,6 +182,28 @@ print_ffmpeg_configure_flags() {
     --enable-decoder='pcm_*'
     --enable-decoder='adpcm_*'
 
+    # Video decoders: the codecs subtitle preview/burning inputs are
+    # actually made of (MP4/MKV/MOV/WebM/AVI rips).
+    --enable-decoder=av1
+    --enable-decoder=ffv1
+    --enable-decoder=flv
+    --enable-decoder=h263
+    --enable-decoder=h264
+    --enable-decoder=hevc
+    --enable-decoder=mjpeg
+    --enable-decoder=mpeg1video
+    --enable-decoder=mpeg2video
+    --enable-decoder=mpeg4
+    --enable-decoder=png
+    --enable-decoder=prores
+    --enable-decoder=theora
+    --enable-decoder=vc1
+    --enable-decoder=vp8
+    --enable-decoder=vp9
+    --enable-decoder=wmv1
+    --enable-decoder=wmv2
+    --enable-decoder=wmv3
+
     # Parsers for stream duration probing & frame boundary detection
     --enable-parser=aac
     --enable-parser=aac_latm
@@ -137,18 +212,47 @@ print_ffmpeg_configure_flags() {
     --enable-parser=cook
     --enable-parser=dca
     --enable-parser=flac
+    --enable-parser=h263
     --enable-parser=h264
     --enable-parser=hevc
+    --enable-parser=mjpeg
     --enable-parser=mlp
     --enable-parser=mpeg4video
     --enable-parser=mpegaudio
     --enable-parser=mpegvideo
     --enable-parser=opus
+    --enable-parser=png
     --enable-parser=sipr
+    --enable-parser=theora
+    --enable-parser=vc1
     --enable-parser=vorbis
     --enable-parser=vp8
     --enable-parser=vp9
+    --enable-parser=wmv3
     --enable-parser=av1
   )
   printf '%s\n' "${flags[@]}"
+}
+
+# Verify a finished FFmpeg configure run did not silently skip required
+# components. In FFmpeg 7.1, feature defines (CONFIG_ZLIB) land in
+# config.h while component defines (CONFIG_*_ENCODER/_FILTER/_MUXER) land
+# in config_components.h, so both headers must be checked. Call from the
+# build directory after configure, before make: assert_ffmpeg_config .
+assert_ffmpeg_config() {
+  local dir="${1:-.}"
+  local sym missing=0
+  for sym in CONFIG_ZLIB CONFIG_LIBX264_ENCODER CONFIG_PNG_ENCODER \
+             CONFIG_AAC_ENCODER CONFIG_WRAPPED_AVFRAME_ENCODER \
+             CONFIG_ASS_FILTER CONFIG_MP4_MUXER CONFIG_IMAGE2_MUXER \
+             CONFIG_IMAGE2PIPE_MUXER; do
+    if ! grep -q "^#define $sym 1$" "$dir/config.h" "$dir/config_components.h" 2>/dev/null; then
+      echo "ERROR: FFmpeg configure silently skipped $sym" >&2
+      missing=1
+    fi
+  done
+  if [[ "$missing" -ne 0 ]]; then
+    return 1
+  fi
+  echo "==> FFmpeg configure result asserts OK"
 }
