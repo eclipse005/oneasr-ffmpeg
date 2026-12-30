@@ -37,7 +37,11 @@ sha256_of() {
 fetch_one() {
   # $1=name $2=url $3=sha256 $4=destdir
   local name="$1" url="$2" sha="$3" destdir="$4"
-  local file="$destdir/$(basename "$url")"
+  local base="$(basename "$url")"
+  if [[ "$base" != "${name}"* ]]; then
+    base="${name}-${base}"
+  fi
+  local file="$destdir/$base"
   if [[ ! -f "$file" ]]; then
     echo "==> [$name] downloading $url"
     curl -fsSL --retry 3 -o "$file.tmp" "$url"
@@ -98,24 +102,26 @@ build_all() {
   fi
   # Fontconfig on Linux is staged under $prefix/usr (see its recipe), so
   # search both pkgconfig dirs; the usr one simply does not exist elsewhere.
-  export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$prefix/usr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/usr/lib/pkgconfig"
+  unset PKG_CONFIG_PATH
   export CPPFLAGS="-I$prefix/include ${CPPFLAGS:-}"
   export CFLAGS="${CFLAGS:-} -fPIC -I$prefix/include"
   export LDFLAGS="-L$prefix/lib ${LDFLAGS:-}"
   local jobs
   jobs="$(default_jobs)"
 
-  # Font provider strategy per platform (libass runtime autodetect order is
-  # CoreText > DirectWrite > Fontconfig): macOS prefers CoreText and Windows
-  # prefers DirectWrite, so fontconfig/expat are Linux-only builds and the
-  # compiled-in fontconfig paths only matter there.
-  local plat
-  case "$(uname -s)" in
-    Darwin) plat="darwin" ;;
-    MINGW*|MSYS*|CYGWIN*) plat="windows" ;;
+  local plat arch
+  case "${TARGET_OS:-$(uname -s)}" in
+    darwin|Darwin) plat="darwin" ;;
+    windows|MINGW*|MSYS*|CYGWIN*|UCRT*) plat="windows" ;;
     *) plat="linux" ;;
   esac
-  echo "==> Platform: $plat"
+  case "${TARGET_ARCH:-$(uname -m)}" in
+    x64|x86_64|amd64|AMD64) arch="x64" ;;
+    arm64|aarch64|ARM64) arch="arm64" ;;
+    *) arch="${TARGET_ARCH:-$(uname -m)}" ;;
+  esac
+  echo "==> Platform: $plat:$arch"
 
   local name version url sha
   while IFS=$'\t' read -r name version url sha; do
@@ -124,14 +130,63 @@ build_all() {
       echo "==> [$name $version] skipped on $plat (native font provider)"
       continue
     fi
+    if [[ "$name" == "nv-codec-headers" && "$plat" == "darwin" ]]; then
+      echo "==> [$name $version] skipped on $plat:$arch"
+      continue
+    fi
+    if [[ "$name" == "amf" && "$plat:$arch" != "windows:x64" ]]; then
+      echo "==> [$name $version] skipped on $plat:$arch"
+      continue
+    fi
+    if [[ "$name" == "libvpl" && "$plat:$arch" != "windows:x64" && "$plat:$arch" != "linux:x64" ]]; then
+      echo "==> [$name $version] skipped on $plat:$arch"
+      continue
+    fi
+    local base="$(basename "$url")"
+    if [[ "$base" != "${name}"* ]]; then
+      base="${name}-${base}"
+    fi
     local src="$srcroot/$name"
     rm -rf "$src"
     mkdir -p "$src"
     echo "==> [$name $version] extracting, configuring, building (static, jobs=$jobs)"
-    tar -xf "$distfiles/$(basename "$url")" -C "$src" --strip-components=1
+    tar -xf "$distfiles/$base" -C "$src" --strip-components=1
     (
       cd "$src"
       case "$name" in
+        nv-codec-headers)
+          make PREFIX="$prefix" LIBDIR=lib install
+          ;;
+        amf)
+          mkdir -p "$prefix/include/AMF"
+          cp -R amf/public/include/. "$prefix/include/AMF/"
+          ;;
+        libvpl)
+          local cmake_prefix="$prefix"
+          local extra_cmake=()
+          if [[ "$plat" == "windows" ]] && command -v cygpath >/dev/null 2>&1; then
+            cmake_prefix="$(cygpath -m "$prefix")"
+          fi
+          if [[ "$plat" == "linux" ]]; then
+            extra_cmake+=(
+              -DMFX_MODULES_DIR=/usr/lib/x86_64-linux-gnu
+              -DENABLE_LIBDIR_IN_RUNTIME_SEARCH=OFF
+            )
+          fi
+          cmake -S . -B b -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$cmake_prefix" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_EXPERIMENTAL=OFF \
+            -DINSTALL_DEV=ON \
+            -DINSTALL_LIB=ON \
+            "${extra_cmake[@]}"
+          cmake --build b --parallel "$jobs"
+          cmake --install b
+          ;;
         zlib)
           ./configure --prefix="$prefix" --static \
             --libdir="$prefix/lib" --includedir="$prefix/include"
@@ -189,17 +244,38 @@ build_all() {
           exit 1
           ;;
       esac
-      make -j"$jobs"
-      if [[ "$name" == "fontconfig" ]]; then
+      if [[ "$name" == "nv-codec-headers" || "$name" == "amf" || "$name" == "libvpl" ]]; then
+        : # installed directly in case branch above
+      elif [[ "$name" == "fontconfig" ]]; then
+        make -j"$jobs"
         make install DESTDIR="$prefix"
         sed -i.bak "s|^prefix=/usr$|prefix=$prefix/usr|" "$prefix/usr/lib/pkgconfig/fontconfig.pc"
         rm -f "$prefix/usr/lib/pkgconfig/fontconfig.pc.bak"
       else
+        make -j"$jobs"
         make install
       fi
     )
     # Fail here, not inside FFmpeg's configure, if a recipe stopped
-    # installing its static archive.
+    # installing its static archive or required headers.
+    case "$name" in
+      nv-codec-headers)
+        if [[ ! -f "$prefix/lib/pkgconfig/ffnvcodec.pc" ]]; then
+          echo "ERROR: [nv-codec-headers] missing ffnvcodec.pc" >&2
+          exit 1
+        fi
+        echo "==> [$name] installed $prefix/lib/pkgconfig/ffnvcodec.pc"
+        continue
+        ;;
+      amf)
+        if [[ ! -f "$prefix/include/AMF/core/Platform.h" ]]; then
+          echo "ERROR: [amf] missing AMF/core/Platform.h" >&2
+          exit 1
+        fi
+        echo "==> [$name] installed $prefix/include/AMF"
+        continue
+        ;;
+    esac
     local lib="lib${name}.a"
     local libpath="$prefix/lib/$lib"
     case "$name" in
@@ -211,6 +287,7 @@ build_all() {
       fontconfig) lib="libfontconfig.a"; libpath="$prefix/usr/lib/$lib" ;;
       libass) lib="libass.a" ;;
       x264) lib="libx264.a" ;;
+      libvpl) lib="libvpl.a" ;;
     esac
     if [[ "$name" != "fontconfig" ]]; then
       libpath="$prefix/lib/$lib"
@@ -227,13 +304,44 @@ build_all() {
   if [[ "$plat" == "linux" ]]; then
     plist="zlib expat freetype2 harfbuzz fribidi fontconfig libass x264"
   fi
-  local p
+  if [[ "$plat" != "darwin" ]]; then
+    plist="$plist ffnvcodec"
+  fi
+  if [[ "$plat:$arch" == "windows:x64" || "$plat:$arch" == "linux:x64" ]]; then
+    plist="$plist vpl"
+  fi
+  local p ver ass_libs
   for p in $plist; do
-    # pkg-config failing here (missing/broken .pc) aborts the build before
-    # FFmpeg's configure gets a chance to silently skip a library.
-    echo "  $p $(pkg-config --modversion "$p")"
+    # Assign separately so pkg-config failures abort instead of being swallowed by echo.
+    ver="$(pkg-config --modversion "$p")"
+    echo "  $p $ver"
   done
-  echo "  libass static libs: $(pkg-config --static --libs libass)"
+  ass_libs="$(pkg-config --static --libs libass)"
+  echo "  libass static libs: $ass_libs"
+
+  if [[ "$plat:$arch" == "windows:x64" || "$plat:$arch" == "linux:x64" ]]; then
+    echo "==> Verifying static libvpl link (MFXLoad/MFXUnload)"
+    local vpl_c="$workdir/vpl_link_test.c"
+    local vpl_bin="$workdir/vpl_link_test"
+    cat > "$vpl_c" <<'EOF'
+#include <vpl/mfxdispatcher.h>
+int main(void) {
+  mfxLoader loader = MFXLoad();
+  if (loader) MFXUnload(loader);
+  return 0;
+}
+EOF
+    local vpl_cflags vpl_libs
+    vpl_cflags="$(pkg-config --cflags vpl)"
+    vpl_libs="$(pkg-config --static --libs vpl)"
+    if [[ "$plat" == "windows" ]]; then
+      "${CC:-gcc}" $vpl_cflags "$vpl_c" -o "$vpl_bin" -static $vpl_libs -lstdc++
+    else
+      "${CC:-gcc}" $vpl_cflags "$vpl_c" -o "$vpl_bin" -static-libgcc -static-libstdc++ $vpl_libs -lstdc++ -lm -ldl -pthread
+    fi
+    rm -f "$vpl_c" "$vpl_bin" "$vpl_bin.exe"
+    echo "  OK: static libvpl link verified"
+  fi
   echo "==> Deps installed to $prefix"
 }
 

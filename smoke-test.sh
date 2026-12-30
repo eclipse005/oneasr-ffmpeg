@@ -19,11 +19,17 @@
 #   4. No extra dynamic dependencies: fully static on Linux, system
 #      libraries only on macOS, standard Windows DLLs only on Windows.
 #
-# Usage: ./smoke-test.sh <path-to-ffmpeg> <fixtures-dir>
+# Usage: ./smoke-test.sh <path-to-ffmpeg> <fixtures-dir> [arch]
 set -euo pipefail
 
-FFMPEG="${1:?usage: smoke-test.sh <ffmpeg-bin> <fixtures-dir>}"
-FIXTURES="${2:?usage: smoke-test.sh <ffmpeg-bin> <fixtures-dir>}"
+FFMPEG="${1:?usage: smoke-test.sh <ffmpeg-bin> <fixtures-dir> [arch]}"
+FIXTURES="${2:?usage: smoke-test.sh <ffmpeg-bin> <fixtures-dir> [arch]}"
+RAW_ARCH="${3:-$(uname -m)}"
+case "$RAW_ARCH" in
+  x64|x86_64|amd64|AMD64) NORM_ARCH="x64" ;;
+  arm64|aarch64|ARM64) NORM_ARCH="arm64" ;;
+  *) NORM_ARCH="$RAW_ARCH" ;;
+esac
 
 TMP_OUT="$(mktemp -d)"
 trap 'rm -rf "$TMP_OUT"' EXIT
@@ -71,12 +77,28 @@ if echo "$VERSION_OUT" | grep -qi 'nonfree'; then
 fi
 
 echo "==> Checking subtitle capabilities (burn.rs probe parity)"
-check_items filters ass scale fps setpts
+check_items filters ass pad scale fps setpts
 check_items encoders libx264 png aac pcm_s16le wrapped_avframe
-check_items muxers mp4 image2 image2pipe wav
+check_items muxers mp4 image2 image2pipe wav null
 check_items decoders h264 hevc vp8 vp9 av1 mpeg4
 # -bsfs prints bare names (one per line); has_item/grep -qx covers it.
 check_items bsfs h264_mp4toannexb hevc_mp4toannexb aac_adtstoasc
+
+UNAME_S="$(uname -s)"
+case "$UNAME_S:$NORM_ARCH" in
+  MINGW*:x64|MSYS*:x64|CYGWIN*:x64|UCRT*:x64)
+    check_items encoders h264_nvenc h264_amf h264_qsv
+    ;;
+  Linux:x64)
+    check_items encoders h264_nvenc h264_qsv
+    ;;
+  Linux:arm64)
+    check_items encoders h264_nvenc
+    ;;
+  Darwin:*)
+    check_items encoders h264_videotoolbox
+    ;;
+esac
 
 BURN_SRC="$FIXTURES/burn.mp4"
 [[ -f "$BURN_SRC" ]] \
@@ -271,18 +293,66 @@ SRC_HASH_AFTER="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.a
 [[ "$SRC_HASH_BEFORE" == "$SRC_HASH_AFTER" ]] || fail "burn modified the source file"
 echo "    OK: source file untouched"
 
+BURN_ODD_SRC="$FIXTURES/burn_odd.mp4"
+[[ -f "$BURN_ODD_SRC" ]] \
+  || fail "missing $BURN_ODD_SRC (workflow prep generates it: 641x361 yuv444p + AAC)"
+echo "==> Odd-dimension pad burn & progress pipe check ($BURN_ODD_SRC)"
+ODD_FILTER="${ASS_ARG},pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0"
+"$FFMPEG" -hide_banner -loglevel error -nostdin -y \
+  -progress pipe:1 -nostats -stats_period 0.25 \
+  -i "$BURN_ODD_SRC" -map 0:V:0 -map '0:a?' -vf "$ODD_FILTER" \
+  -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p \
+  -c:a copy -movflags +faststart "$TMP_OUT/burned_odd.mp4" \
+  > "$TMP_OUT/odd_progress.txt"
+grep -q '^progress=end$' "$TMP_OUT/odd_progress.txt" || fail "missing progress=end on odd burn"
+ODD_PROBE="$("$FFMPEG" -hide_banner -i "$TMP_OUT/burned_odd.mp4" 2>&1 || true)"
+echo "$ODD_PROBE" | grep -q '642x362' || { echo "$ODD_PROBE" >&2; fail "expected padded 642x362 output"; }
+echo "    OK: odd 641x361 padded to 642x362 with progress=end"
+
 echo "==> Checking for extra dynamic dependencies"
-UNAME_S="$(uname -s)"
 case "$UNAME_S" in
   Linux)
-    if command -v file >/dev/null 2>&1 && file "$FFMPEG" | grep -q "statically linked"; then
-      echo "    OK: statically linked ($(file "$FFMPEG"))"
-    elif ldd "$FFMPEG" 2>&1 | grep -q "not a dynamic executable"; then
-      echo "    OK: ldd reports a static executable"
-    else
-      ldd "$FFMPEG" 2>&1 || true
-      fail "Linux build must be fully static (no dynamic dependencies)"
+    # Hybrid-static build: third-party libs (libass/libx264/fonts/zlib/libvpl)
+    # are statically linked; only glibc base libraries may remain dynamic so
+    # dlopen() can load user GPU drivers at runtime.
+    NEEDED="$(readelf -dW "$FFMPEG" | awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $5); print $5 }')"
+    echo "$NEEDED"
+    if readelf -dW "$FFMPEG" | grep -qE '\((RPATH|RUNPATH)\)'; then
+      readelf -dW "$FFMPEG" | grep -E '\((RPATH|RUNPATH)\)' >&2
+      fail "Linux binary must not contain RPATH/RUNPATH"
     fi
+    if [[ "$NORM_ARCH" == "arm64" ]]; then
+      LOADER="ld-linux-aarch64.so.1"
+      EXPECT_INTERP="/lib/ld-linux-aarch64.so.1"
+    else
+      LOADER="ld-linux-x86-64.so.2"
+      EXPECT_INTERP="/lib64/ld-linux-x86-64.so.2"
+    fi
+    INTERP="$(readelf -lW "$FFMPEG" | awk '/Requesting program interpreter:/ { gsub(/[\[\]]/, "", $NF); print $NF }')"
+    [[ "$INTERP" == "$EXPECT_INTERP" ]] || fail "expected ELF interpreter $EXPECT_INTERP, got '${INTERP:-none}'"
+    echo "    OK: ELF interpreter = $INTERP"
+    has_libc=0
+    bad=""
+    while IFS= read -r lib; do
+      [[ -z "$lib" ]] && continue
+      case "$lib" in
+        libc.so.6) has_libc=1 ;;
+        libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|"$LOADER") ;;
+        *) bad="$bad $lib" ;;
+      esac
+    done <<< "$NEEDED"
+    [[ "$has_libc" -eq 1 ]] || fail "expected dynamic libc.so.6 (hybrid-static glibc build)"
+    [[ -z "$bad" ]] || fail "unexpected dynamic dependencies on Linux:$bad"
+    MAX_GLIBC="$(readelf -V "$FFMPEG" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n 1 || true)"
+    echo "    OK: max glibc symbol version = ${MAX_GLIBC:-none}"
+    if [[ -n "$MAX_GLIBC" ]]; then
+      python3 - "$MAX_GLIBC" <<'PY'
+import sys
+ver = tuple(int(p) for p in sys.argv[1].split("_", 1)[1].split("."))
+assert ver <= (2, 35), f"binary requires {sys.argv[1]} > GLIBC_2.35"
+PY
+    fi
+    echo "    OK: Linux hybrid-static dependency allowlist passed"
     ;;
   Darwin)
     otool -L "$FFMPEG" > "$TMP_OUT/otool.txt"
@@ -297,7 +367,7 @@ case "$UNAME_S" in
     echo "    OK: only macOS system libraries linked"
     cat "$TMP_OUT/otool.txt"
     ;;
-  MINGW*|MSYS*|CYGWIN*)
+  MINGW*|MSYS*|CYGWIN*|UCRT*)
     objdump -p "$FFMPEG" | grep "DLL Name:" | awk '{print tolower($NF)}' > "$TMP_OUT/dlls.txt"
     cat "$TMP_OUT/dlls.txt"
     bad=""

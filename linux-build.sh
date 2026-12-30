@@ -1,43 +1,49 @@
 #!/usr/bin/env bash
-# Linux build script, executed INSIDE the Alpine container on the Ubuntu
-# (glibc) CI runner:
-#   docker run --rm -v "$PWD:/work" -w /work alpine:3.21 sh -c \
-#     'apk add --no-cache build-base bash coreutils pkgconf gperf xz bzip2 curl file make;
-#      [ "$(uname -m)" = x86_64 ] && apk add --no-cache nasm;
-#      bash ./linux-build.sh'
-#
-# Alpine's gcc/g++ are native musl builds, so CC and CXX are one consistent
-# toolchain: HarfBuzz (C++) objects and the C code link against the same
-# musl libstdc++, unlike Ubuntu's musl-gcc paired with a glibc g++.
-# The resulting ffmpeg is fully static (musl) and runs on any Linux.
+# Linux build script, executed INSIDE an ubuntu:22.04 (glibc 2.35) container
+# on the Ubuntu CI runner so all third-party libraries (libass, libx264,
+# fonts, zlib, libvpl) remain statically linked while libc/libm/libdl/pthread
+# stay dynamic — allowing dlopen() of user GPU drivers (NVENC / oneVPL QSV)
+# at runtime with broad glibc >= 2.35 compatibility.
 set -euo pipefail
 
 ROOT="$PWD"
 export CC=gcc CXX=g++
-
-bash ./build-deps.sh "$ROOT/deps-install" "$ROOT/deps-build"
+P="$ROOT/deps-install"
 
 source ./configure-flags.sh
-mapfile -t FLAGS < <(print_ffmpeg_configure_flags)
-export PKG_CONFIG_PATH="$ROOT/deps-install/lib/pkgconfig:$ROOT/deps-install/usr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+ARCH="$(detect_ffmpeg_arch)"
+export TARGET_OS=linux TARGET_ARCH="$ARCH"
+
+bash ./build-deps.sh "$P" "$ROOT/deps-build"
+
+# Ensure any `-lstdc++` emitted by static .pc files resolves to libstdc++.a
+# rather than dragging in libstdc++.so.6.
+STDCPP_A="$(g++ -print-file-name=libstdc++.a)"
+if [[ ! -f "$STDCPP_A" ]]; then
+  echo "ERROR: could not locate static libstdc++.a (got '$STDCPP_A')" >&2
+  exit 1
+fi
+ln -sf "$STDCPP_A" "$P/lib/libstdc++.a"
+
+mapfile -t FLAGS < <(print_ffmpeg_configure_flags linux "$ARCH")
+export PKG_CONFIG_LIBDIR="$P/lib/pkgconfig:$P/usr/lib/pkgconfig"
+unset PKG_CONFIG_PATH
 
 mkdir -p build
 cd build
 ../src/configure \
   --cc=gcc \
+  --ld=g++ \
   --pkg-config-flags=--static \
-  --extra-cflags="-I$ROOT/deps-install/include" \
-  --extra-ldflags="-static -L$ROOT/deps-install/lib" \
-  --extra-libs=-lstdc++ \
+  --extra-cflags="-I$P/include" \
+  --extra-ldflags="-L$P/lib -L$P/usr/lib -static-libgcc -static-libstdc++" \
+  --extra-libs="-lm -ldl -pthread" \
   "${FLAGS[@]}"
 
-# Fail loudly if configure silently skipped a required component instead
-# of producing a binary that only fails later (or worse, ships broken).
-# Shared with the macOS/Windows jobs; checks config.h and
-# config_components.h (FFmpeg 7.1 splits feature/component defines).
-assert_ffmpeg_config .
+assert_ffmpeg_config . linux "$ARCH"
 
 make -j"$(nproc)" ffmpeg
 strip ffmpeg
 file ffmpeg
+readelf -dW ffmpeg | grep -E 'NEEDED|RPATH|RUNPATH' || true
 ls -lh ffmpeg

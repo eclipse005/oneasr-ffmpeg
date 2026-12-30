@@ -31,6 +31,12 @@ print_static_deps() {
     # snapshots after 2019, so pin the GitLab archive of the `stable`
     # branch commit b35605ac (2025-06-08) instead.
     $'x264\tb35605ac-20250608\thttps://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.bz2\t6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224'
+    # nv-codec-headers: MIT header-only NVIDIA Video Codec SDK interface (Linux + Windows).
+    $'nv-codec-headers\tn12.1.14.0\thttps://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n12.1.14.0.tar.gz\t2fefaa227d2a3b4170797796425a59d1dd2ed5fd231db9b4244468ba327acd0b'
+    # AMF: MIT header-only AMD Advanced Media Framework SDK headers (Windows x64).
+    $'amf\tv1.4.35\thttps://github.com/GPUOpen-LibrariesAndSDKs/AMF/archive/refs/tags/v1.4.35.tar.gz\t5d93101eae5895247bea58cff40bb84424158170ae7f931105666157cc187636'
+    # libvpl: MIT Intel oneVPL static dispatcher library (Windows x64 + Linux x64).
+    $'libvpl\tv2.13.0\thttps://github.com/intel/libvpl/archive/refs/tags/v2.13.0.tar.gz\t1c740e2b58f7853f56b618bdb7d4a7e5d37f8c1a9b30105a0b79ba80873e1cbd'
   )
   printf '%s\n' "${deps[@]}"
 }

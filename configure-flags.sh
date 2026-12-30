@@ -16,7 +16,26 @@
 # required and `--enable-nonfree` is forbidden (nonfree code must never be
 # linked into a redistributable build).
 
+# Detect normalized OS (linux|darwin|windows) and arch (x64|arm64).
+detect_ffmpeg_os() {
+  case "${TARGET_OS:-$(uname -s)}" in
+    darwin|Darwin) echo "darwin" ;;
+    windows|MINGW*|MSYS*|CYGWIN*|UCRT*) echo "windows" ;;
+    *) echo "linux" ;;
+  esac
+}
+
+detect_ffmpeg_arch() {
+  case "${TARGET_ARCH:-$(uname -m)}" in
+    x64|x86_64|amd64|AMD64) echo "x64" ;;
+    arm64|aarch64|ARM64) echo "arm64" ;;
+    *) echo "${TARGET_ARCH:-$(uname -m)}" ;;
+  esac
+}
+
 print_ffmpeg_configure_flags() {
+  local plat="${1:-$(detect_ffmpeg_os)}"
+  local arch="${2:-$(detect_ffmpeg_arch)}"
   local flags=(
     --disable-everything
     --disable-avdevice
@@ -82,6 +101,7 @@ print_ffmpeg_configure_flags() {
     --enable-filter=null
     --enable-filter=format
     --enable-filter=ass
+    --enable-filter=pad
     --enable-filter=scale
     --enable-filter=fps
     --enable-filter=setpts
@@ -231,6 +251,48 @@ print_ffmpeg_configure_flags() {
     --enable-parser=wmv3
     --enable-parser=av1
   )
+  # Platform hardware H.264 encoders (runtime driver loading; no nonfree deps).
+  case "$plat:$arch" in
+    windows:x64)
+      flags+=(
+        --enable-ffnvcodec
+        --enable-nvenc
+        --enable-encoder=h264_nvenc
+        --enable-amf
+        --enable-encoder=h264_amf
+        --enable-libvpl
+        --enable-d3d11va
+        --enable-encoder=h264_qsv
+      )
+      ;;
+    linux:x64)
+      flags+=(
+        --enable-ffnvcodec
+        --enable-nvenc
+        --enable-encoder=h264_nvenc
+        --enable-libvpl
+        --enable-encoder=h264_qsv
+      )
+      ;;
+    linux:arm64)
+      flags+=(
+        --enable-ffnvcodec
+        --enable-nvenc
+        --enable-encoder=h264_nvenc
+      )
+      ;;
+    darwin:x64|darwin:arm64)
+      flags+=(
+        --enable-videotoolbox
+        --enable-pthreads
+        --enable-encoder=h264_videotoolbox
+      )
+      ;;
+    *)
+      echo "ERROR: unsupported target '$plat:$arch'" >&2
+      return 1
+      ;;
+  esac
   printf '%s\n' "${flags[@]}"
 }
 
@@ -238,14 +300,45 @@ print_ffmpeg_configure_flags() {
 # components. In FFmpeg 7.1, feature defines (CONFIG_ZLIB) land in
 # config.h while component defines (CONFIG_*_ENCODER/_FILTER/_MUXER) land
 # in config_components.h, so both headers must be checked. Call from the
-# build directory after configure, before make: assert_ffmpeg_config .
+# build directory after configure, before make: assert_ffmpeg_config . <os> <arch>
 assert_ffmpeg_config() {
   local dir="${1:-.}"
+  local plat="${2:-$(detect_ffmpeg_os)}"
+  local arch="${3:-$(detect_ffmpeg_arch)}"
+  local syms=(
+    CONFIG_ZLIB
+    CONFIG_LIBX264_ENCODER
+    CONFIG_PNG_ENCODER
+    CONFIG_AAC_ENCODER
+    CONFIG_WRAPPED_AVFRAME_ENCODER
+    CONFIG_ASS_FILTER
+    CONFIG_PAD_FILTER
+    CONFIG_SCALE_FILTER
+    CONFIG_MP4_MUXER
+    CONFIG_NULL_MUXER
+    CONFIG_IMAGE2_MUXER
+    CONFIG_IMAGE2PIPE_MUXER
+  )
+  case "$plat:$arch" in
+    windows:x64)
+      syms+=(CONFIG_H264_NVENC_ENCODER CONFIG_H264_AMF_ENCODER CONFIG_H264_QSV_ENCODER)
+      ;;
+    linux:x64)
+      syms+=(CONFIG_H264_NVENC_ENCODER CONFIG_H264_QSV_ENCODER)
+      ;;
+    linux:arm64)
+      syms+=(CONFIG_H264_NVENC_ENCODER)
+      ;;
+    darwin:x64|darwin:arm64)
+      syms+=(CONFIG_H264_VIDEOTOOLBOX_ENCODER)
+      ;;
+    *)
+      echo "ERROR: unsupported target '$plat:$arch'" >&2
+      return 1
+      ;;
+  esac
   local sym missing=0
-  for sym in CONFIG_ZLIB CONFIG_LIBX264_ENCODER CONFIG_PNG_ENCODER \
-             CONFIG_AAC_ENCODER CONFIG_WRAPPED_AVFRAME_ENCODER \
-             CONFIG_ASS_FILTER CONFIG_MP4_MUXER CONFIG_IMAGE2_MUXER \
-             CONFIG_IMAGE2PIPE_MUXER; do
+  for sym in "${syms[@]}"; do
     if ! grep -q "^#define $sym 1$" "$dir/config.h" "$dir/config_components.h" 2>/dev/null; then
       echo "ERROR: FFmpeg configure silently skipped $sym" >&2
       missing=1
@@ -254,5 +347,5 @@ assert_ffmpeg_config() {
   if [[ "$missing" -ne 0 ]]; then
     return 1
   fi
-  echo "==> FFmpeg configure result asserts OK"
+  echo "==> FFmpeg configure result asserts OK ($plat:$arch)"
 }

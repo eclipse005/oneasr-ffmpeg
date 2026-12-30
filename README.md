@@ -11,15 +11,25 @@ Static, self-contained GPL FFmpeg builds for [OneAsr](https://github.com/eclipse
    stream (the `ass`/`setpts`/`fps`/`scale` filter chain, `png` encoder,
    `image2pipe` muxer; see `extract_frame_inner` / `preview_stream_inner` in
    OneAsr's `crates/oneasr-core/src/subtitle/burn.rs`)
-4. Hard-burning subtitles into a new MP4 — `ass` filter + `libx264`
-   (`-preset medium -crf 18 -pix_fmt yuv420p`), audio copied (`-c:a copy`),
-   `+faststart` (see `burn_mp4` in the same file)
+4. Hard-burning subtitles into a new MP4 — `ass` + `pad`/`scale` filter +
+   platform H.264 hardware encoder (`h264_nvenc` / `h264_qsv` / `h264_amf` /
+   `h264_videotoolbox`) with `libx264` fallback (`-preset medium -crf 18 -pix_fmt yuv420p`),
+   audio copied (or transcoded to AAC), `+faststart` (see `crates/oneasr-core/src/subtitle/burn.rs`)
 
 This repository builds official, unmodified FFmpeg source with
 `--disable-everything` and enables only the containers, decoders, filters,
 bitstream filters, encoders and muxers those operations need, plus
-`--enable-libass` and `--enable-libx264`. No network protocols (local `file`
-and `pipe` only), no `ffplay`, no `ffprobe`, no hardware decoding.
+`--enable-libass`, `--enable-libx264`, `--enable-filter=pad`, and per-platform
+H.264 hardware encoders (runtime driver loading only; no bundled GPU drivers).
+No network protocols (local `file` and `pipe` only), no `ffplay`, no `ffprobe`,
+no hardware decoding.
+
+| Platform | Hardware H.264 encoders | Runtime linkage |
+| --- | --- | --- |
+| Windows x64 (`UCRT64`) | `h264_nvenc`, `h264_qsv`, `h264_amf` | static third-party libs; standard Windows system DLLs only |
+| Linux x64 (`ubuntu:22.04`) | `h264_nvenc`, `h264_qsv` | hybrid-static: third-party libs static; glibc `<= 2.35` base libs dynamic so `dlopen()` loads GPU drivers |
+| Linux arm64 (`ubuntu:22.04`) | `h264_nvenc` | hybrid-static: third-party libs static; glibc `<= 2.35` base libs dynamic |
+| macOS arm64 / x64 | `h264_videotoolbox` | static third-party libs; Apple system frameworks only |
 
 ## License
 
@@ -57,14 +67,15 @@ zlib → expat → freetype → harfbuzz → fribidi → fontconfig → libass, 
 (expat/fontconfig are Linux-only; see font providers below.)
 
 FFmpeg is then configured with that prefix first on the pkg-config path
-plus `--pkg-config-flags=--static`, so `libass.a` / `libx264.a` (and their
-private dependencies) are linked in, and each job asserts the resulting
-`config.h` actually enabled the required components instead of silently
-skipping them. Linux builds in an Alpine container with native musl
-gcc/g++ (one consistent C/C++ toolchain — see `linux-build.sh`) and links
-fully static. The smoke test asserts there are no extra dynamic
-dependencies (fully static on Linux, system libraries only on macOS,
-standard Windows system DLLs only on Windows).
+plus `--pkg-config-flags=--static`, so `libass.a` / `libx264.a` / `libvpl.a`
+(and their private dependencies) are linked in, and each job asserts the
+resulting `config.h` and `config_components.h` actually enabled the required
+components instead of silently skipping them. Linux builds in an
+`ubuntu:22.04` container (glibc 2.35 hybrid-static: third-party libs static,
+only glibc base libs dynamic so `dlopen()` loads user GPU drivers). The smoke
+test enforces platform dynamic-dependency allowlists (glibc base allowlist +
+`GLIBC_ <= 2.35` on Linux, system frameworks/libs only on macOS, standard
+Windows system DLLs only on Windows).
 
 Font discovery per platform: macOS uses CoreText and Windows uses
 DirectWrite (libass's native providers, preferred by its runtime
@@ -87,6 +98,9 @@ Current pins (authoritative list: `deps-versions.sh`):
 | fontconfig | 2.14.2 | freedesktop.org/software/fontconfig |
 | libass | 0.17.1 | github.com/libass/libass |
 | x264 | b35605ac (stable, 2025-06-08) | code.videolan.org/videolan/x264 archive |
+| nv-codec-headers | n12.1.14.0 | github.com/FFmpeg/nv-codec-headers (MIT, header-only) |
+| amf | v1.4.35 | github.com/GPUOpen-LibrariesAndSDKs/AMF (MIT, header-only, Windows x64) |
+| libvpl | v2.13.0 | github.com/intel/libvpl (MIT, static dispatcher, Windows/Linux x64) |
 
 ## Assets
 
@@ -101,9 +115,9 @@ Each `*-gpl` release ships the five archives (each containing a single
 
 ## Triggering a Build / Release
 
-- Push a tag matching `*-gpl` (for example `7.1.2-gpl` — the FFmpeg version
-  is the tag with the `-gpl` suffix stripped): this builds and publishes
-  the GitHub Release.
+- Push a tag matching `X.Y.Z[-rN]-gpl` (for example `7.1.2-r2-gpl` — the FFmpeg
+  version is the leading `X.Y.Z`): this builds and publishes a new GitHub
+  Release and refuses to overwrite an existing tag.
 - Or run **Build GPL FFmpeg** manually via **Actions ->
   workflow_dispatch** (the release tag input must end in `-gpl`). The
   `publish` checkbox defaults to off: an unchecked run only builds, uploads
@@ -122,21 +136,20 @@ Each `*-gpl` release ships the five archives (each containing a single
 
 ## Building from source
 
-Prerequisites per platform: a C toolchain (`clang` on macOS, MSYS2
-MinGW-w64 GCC on Windows; Linux CI uses the Alpine container in
-`build.yml` — for a local Linux build use Alpine's native gcc/g++ or a
-musl gcc/g++ pair, never musl-gcc with a glibc g++), `pkg-config`, `gperf`
-(fontconfig build, Linux), `nasm` on x86_64, `curl`, `make`,
-`xz`/`bzip2` for the tarballs.
+Prerequisites per platform: a C/C++ toolchain (`clang` on macOS, MSYS2
+`UCRT64` GCC on Windows, `ubuntu:22.04` `build-essential` on Linux — see
+`build.yml`), `cmake`, `ninja`, `pkg-config`, `gperf` (fontconfig build,
+Linux), `nasm` on x86_64, `curl`, `make`, `xz`/`bzip2` for the tarballs.
 
 ```sh
-# 1. Static libass/libx264 dependency tree (pinned + SHA-256 verified)
+# 1. Static dependency tree (pinned + SHA-256 verified)
 bash ./build-deps.sh "$PWD/deps-install" "$PWD/deps-build"
 
 # 2. FFmpeg (official tarball, GPG/SHA-256 verification as in build.yml)
 source ./configure-flags.sh
 mapfile -t FLAGS < <(print_ffmpeg_configure_flags)   # bash 4+; macOS: array loop as in build.yml
-export PKG_CONFIG_PATH="$PWD/deps-install/lib/pkgconfig"
+export PKG_CONFIG_LIBDIR="$PWD/deps-install/lib/pkgconfig:$PWD/deps-install/usr/lib/pkgconfig"
+unset PKG_CONFIG_PATH
 ../src/configure \
   --pkg-config-flags=--static \
   --extra-cflags="-I$PWD/deps-install/include" \
@@ -145,13 +158,14 @@ export PKG_CONFIG_PATH="$PWD/deps-install/lib/pkgconfig"
 make -j ffmpeg
 ```
 
-Platform notes (all in `build.yml`): Linux builds inside
-`alpine:3.21` via `linux-build.sh` (`--cc=gcc`, `-static`,
-`-lstdc++`); macOS adds `-mmacosx-version-min` (11.0 on arm64, 10.15 on
-x64) to dependency and FFmpeg CFLAGS/LDFLAGS and `-lc++`; Windows builds
-under MSYS2 MINGW64 with `-static` and `-lstdc++`. Each platform job
-writes the stripped executable and zip sizes (MiB) to the GitHub Actions
-step summary.
+Platform notes (all in `build.yml`): Linux builds inside `ubuntu:22.04` via
+`linux-build.sh` (`--cc=gcc --ld=g++ -static-libgcc -static-libstdc++`,
+glibc `<= 2.35` base libs dynamic, `libstdc++.a` symlinked into
+`deps-install/lib`); macOS adds `-mmacosx-version-min` (11.0 on arm64, 10.15
+on x64) plus `MACOSX_DEPLOYMENT_TARGET` to dependency and FFmpeg flags and
+`-lc++`; Windows builds under MSYS2 `UCRT64` with `-static` and `-lstdc++`.
+Each platform job writes the stripped executable and zip sizes (MiB) to the
+GitHub Actions step summary.
 
 Quick local syntax check of the scripts themselves (no build):
 
