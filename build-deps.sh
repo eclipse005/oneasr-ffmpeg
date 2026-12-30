@@ -42,21 +42,29 @@ fetch_one() {
     base="${name}-${base}"
   fi
   local file="$destdir/$base"
-  if [[ ! -f "$file" ]]; then
-    echo "==> [$name] downloading $url"
-    curl -fsSL --retry 3 -o "$file.tmp" "$url"
-    mv "$file.tmp" "$file"
-  fi
-  local actual
-  actual="$(sha256_of "$file")"
-  if [[ "$actual" != "$sha" ]]; then
-    echo "ERROR: SHA-256 mismatch for $name" >&2
-    echo "  file:     $file" >&2
-    echo "  expected: $sha" >&2
-    echo "  actual:   $actual" >&2
-    exit 1
-  fi
-  echo "==> [$name] SHA-256 OK (${file##*/})"
+  local actual="" attempt
+  for attempt in 1 2 3; do
+    if [[ ! -f "$file" ]]; then
+      echo "==> [$name] downloading $url (attempt $attempt/3)"
+      curl -fsSL --retry 3 -o "$file.tmp" "$url"
+      mv "$file.tmp" "$file"
+    fi
+    actual="$(sha256_of "$file")"
+    if [[ "$actual" == "$sha" ]]; then
+      echo "==> [$name] SHA-256 OK (${file##*/})"
+      return 0
+    fi
+    echo "WARN: SHA-256 mismatch for $name (attempt $attempt/3): actual=$actual" >&2
+    rm -f "$file"
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep 2
+    fi
+  done
+  echo "ERROR: SHA-256 mismatch for $name" >&2
+  echo "  file:     $file" >&2
+  echo "  expected: $sha" >&2
+  echo "  actual:   $actual" >&2
+  exit 1
 }
 
 fetch_all() {
@@ -164,6 +172,14 @@ build_all() {
         libvpl)
           local cmake_prefix="$prefix"
           local extra_cmake=()
+          if [[ "$plat" == "windows" ]]; then
+            # libvpl v2.13.0 checks `#if _MSC_VER < 1400` without `defined(_MSC_VER)`,
+            # redefining wcscpy_s and breaking MinGW UCRT64 stralign.h (fixed upstream in v2.18.0).
+            sed -i 's/^#if _MSC_VER < 1400/#if defined(_MSC_VER) \&\& _MSC_VER < 1400/' \
+              libvpl/src/windows/mfx_dispatcher_defs.h
+            grep -q '^#if defined(_MSC_VER) && _MSC_VER < 1400' \
+              libvpl/src/windows/mfx_dispatcher_defs.h
+          fi
           if [[ "$plat" == "windows" ]] && command -v cygpath >/dev/null 2>&1; then
             cmake_prefix="$(cygpath -m "$prefix")"
           fi
